@@ -100,6 +100,7 @@ namespace work_monitor
             UpdateStatus(_monitor.State, _monitor.LastActivitySource);
             UpdateActivityInfo();
             UpdateStatusNote();
+            UpdateSessionButtons();
             RefreshHistory();
             _refreshTimer.Start();
 
@@ -684,6 +685,11 @@ namespace work_monitor
             }
 
             string? note = _historyRecorder.CurrentSessionNote;
+            if (note is null && _historyRecorder.PendingSessionNote is { } pending)
+            {
+                note = $"Next session: {pending} (waiting for activity)";
+            }
+
             if (string.IsNullOrWhiteSpace(note))
             {
                 StatusNoteText.Text = string.Empty;
@@ -694,6 +700,40 @@ namespace work_monitor
                 StatusNoteText.Text = note;
                 StatusNoteText.Visibility = Visibility.Visible;
             }
+        }
+
+        private void UpdateSessionButtons()
+        {
+            EndSessionButton.IsEnabled = _historyRecorder.CurrentSessionStart is not null;
+        }
+
+        private void NewSessionButton_Click(object sender, RoutedEventArgs e)
+        {
+            string? currentNote = _historyRecorder.CurrentSessionNote ?? _historyRecorder.PendingSessionNote;
+
+            var dialog = new SessionNoteDialog(currentNote) { Owner = this };
+            if (dialog.ShowDialog() != true)
+            {
+                return;
+            }
+
+            _historyRecorder.StartNewSession(dialog.SessionNote);
+            UpdateSessionButtons();
+            UpdateStatusNote();
+            UpdateTodayWorkTime();
+        }
+
+        private void EndSessionButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_historyRecorder.CurrentSessionStart is null)
+            {
+                return;
+            }
+
+            _historyRecorder.EndSession();
+            UpdateSessionButtons();
+            UpdateStatusNote();
+            UpdateTodayWorkTime();
         }
 
         private void UpdateHistoryNoteCell(DateTimeOffset start, string? note, bool updatePersisted = false)
@@ -1426,6 +1466,7 @@ namespace work_monitor
                 RefreshHistory();
                 UpdateTodayWorkTime();
                 UpdateStatusNote();
+                UpdateSessionButtons();
             }));
         }
 
@@ -1556,24 +1597,39 @@ namespace work_monitor
                     isInProgress: true));
             }
 
-            // Append per-day totals to the group (date) labels.
-            var dayTotalByLabel = new Dictionary<string, TimeSpan>();
-            foreach (KeyValuePair<DateTime, TimeSpan> kv in dayTotals)
+            // Build one summary per day: first start, last finish and the day's total.
+            var dayGroups = new Dictionary<DateTime, DayGroup>();
+            foreach (IGrouping<DateTime, HistoryRow> dayRows in rows.GroupBy(row => row.Date))
             {
-                dayTotalByLabel[FormatDateLabel(kv.Key)] = kv.Value;
+                DateTimeOffset firstStart = dayRows.Min(row => row.Start);
+                List<DateTimeOffset> stops = dayRows
+                    .Where(row => row.Stop.HasValue)
+                    .Select(row => row.Stop!.Value)
+                    .ToList();
+
+                string finishText = dayRows.Any(row => row.IsInProgress)
+                    ? "in progress"
+                    : stops.Count > 0
+                        ? stops.Max().LocalDateTime.ToString("HH:mm:ss", CultureInfo.CurrentCulture)
+                        : "--:--:--";
+
+                dayTotals.TryGetValue(dayRows.Key, out TimeSpan total);
+                dayGroups[dayRows.Key] = new DayGroup(
+                    dayRows.Key,
+                    FormatDateLabel(dayRows.Key),
+                    firstStart.LocalDateTime.ToString("HH:mm:ss", CultureInfo.CurrentCulture),
+                    finishText,
+                    FormatDurationNoSeconds(total));
             }
 
             foreach (HistoryRow row in rows)
             {
-                if (dayTotalByLabel.TryGetValue(row.DateLabel, out TimeSpan dayTotal))
-                {
-                    row.DateLabel = $"{row.DateLabel}  —  Total: {FormatDurationNoSeconds(dayTotal)}";
-                }
+                row.DayGroup = dayGroups[row.Date];
             }
 
             HistoryDataGrid.ItemsSource = new ListCollectionView(rows)
             {
-                GroupDescriptions = { new PropertyGroupDescription(nameof(HistoryRow.DateLabel)) }
+                GroupDescriptions = { new PropertyGroupDescription(nameof(HistoryRow.DayGroup)) }
             };
 
             if (selectStart is { } startToSelect)
@@ -1693,8 +1749,11 @@ namespace work_monitor
         /// <summary>The local day this row belongs to.</summary>
         public DateTime Date { get; }
 
-        /// <summary>The group header label, including the day total.</summary>
+        /// <summary>The plain date label of the row's day.</summary>
         public string DateLabel { get; set; }
+
+        /// <summary>The shared summary object used to group this row by day.</summary>
+        public DayGroup? DayGroup { get; internal set; }
 
         /// <summary>The persisted start of the record. Updated after an edit is saved.</summary>
         public DateTimeOffset Start { get; internal set; }
@@ -1824,6 +1883,40 @@ namespace work_monitor
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
         }
+    }
+
+    /// <summary>
+    /// The summary shown in a history day header: the day's first start, last finish and total.
+    /// One instance is shared by all rows of a day so the DataGrid groups them together.
+    /// </summary>
+    internal sealed class DayGroup : IEquatable<DayGroup>
+    {
+        public DayGroup(DateTime date, string label, string firstStartText, string lastFinishText, string totalText)
+        {
+            Date = date;
+            Label = label;
+            FirstStartText = firstStartText;
+            LastFinishText = lastFinishText;
+            TotalText = totalText;
+        }
+
+        public DateTime Date { get; }
+
+        public string Label { get; }
+
+        public string FirstStartText { get; }
+
+        public string LastFinishText { get; }
+
+        public string TotalText { get; }
+
+        public bool Equals(DayGroup? other) => other is not null && Date == other.Date;
+
+        public override bool Equals(object? obj) => Equals(obj as DayGroup);
+
+        public override int GetHashCode() => Date.GetHashCode();
+
+        public override string ToString() => Label;
     }
 
     internal sealed class WeekOption

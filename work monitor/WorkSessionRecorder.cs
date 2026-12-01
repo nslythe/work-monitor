@@ -17,6 +17,7 @@ namespace work_monitor
 
         private DateTimeOffset? _sessionStart;
         private string? _sessionNote;
+        private string? _pendingNote;
         private bool _disposed;
 
         /// <summary>Raised after a session starts, ends or fails to save. Invoked on the monitor thread.</summary>
@@ -74,6 +75,22 @@ namespace work_monitor
             }
         }
 
+        /// <summary>
+        /// Note waiting for a manually started session. It is used when a new session is
+        /// requested while the monitor is not working: the session starts on the first real
+        /// activity instead, so idle time is never counted.
+        /// </summary>
+        public string? PendingSessionNote
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _pendingNote;
+                }
+            }
+        }
+
         /// <summary>Message of the last failed history write, or <c>null</c> when all writes succeeded.</summary>
         public string? LastError { get; private set; }
 
@@ -109,6 +126,77 @@ namespace work_monitor
         }
 
         /// <summary>
+        /// Finishes the running session at the current time and starts a new one with a label,
+        /// so a change of task is visible in the history as two separate sessions. If the
+        /// monitor is not working, the label is held until the first activity and the session
+        /// starts then, so idle time is never counted.
+        /// </summary>
+        public void StartNewSession(string? note)
+        {
+            DateTimeOffset now = DateTimeOffset.Now;
+            bool historyChanged = false;
+
+            lock (_gate)
+            {
+                if (_sessionStart is { } start)
+                {
+                    // End at the last detected activity, as automatic stops do, so a pause
+                    // before the click is not counted as work.
+                    DateTimeOffset stop = ToLocal(_monitor.LastActivityUtc);
+                    Write(start, stop <= start ? now : stop, _sessionNote);
+                    _sessionStart = null;
+                    _sessionNote = null;
+                    historyChanged = true;
+                }
+
+                if (_monitor.State == WorkState.Working)
+                {
+                    _sessionStart = now;
+                    _sessionNote = NormalizeNote(note);
+                    _pendingNote = null;
+                    historyChanged = true;
+                }
+                else
+                {
+                    _sessionNote = null;
+                    _pendingNote = NormalizeNote(note);
+                }
+            }
+
+            if (historyChanged)
+            {
+                HistoryChanged?.Invoke(this, EventArgs.Empty);
+            }
+
+            CurrentSessionNoteChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        /// <summary>Finishes the running session at the current time without starting another one.</summary>
+        public void EndSession()
+        {
+            bool historyChanged = false;
+
+            lock (_gate)
+            {
+                if (_sessionStart is { } start)
+                {
+                    DateTimeOffset stop = ToLocal(_monitor.LastActivityUtc);
+                    Write(start, stop <= start ? DateTimeOffset.Now : stop, _sessionNote);
+                    _sessionStart = null;
+                    _sessionNote = null;
+                    _pendingNote = null;
+                    historyChanged = true;
+                }
+            }
+
+            if (historyChanged)
+            {
+                HistoryChanged?.Invoke(this, EventArgs.Empty);
+                CurrentSessionNoteChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        /// <summary>
         /// Starts a session on the first input, even when the monitor was already
         /// <see cref="WorkState.Working"/> (for example right after the application starts), so
         /// a continuously active user still gets a history record.
@@ -122,9 +210,11 @@ namespace work_monitor
             {
                 if (_sessionStart is null)
                 {
+                    string? previousNote = _sessionNote;
                     _sessionStart = ToLocal(_monitor.LastActivityUtc);
-                    noteCleared = _sessionNote is not null;
-                    _sessionNote = null;
+                    _sessionNote = _pendingNote;
+                    _pendingNote = null;
+                    noteCleared = !string.Equals(previousNote, _sessionNote, StringComparison.Ordinal);
                     started = true;
                 }
             }
@@ -151,9 +241,11 @@ namespace work_monitor
                     case WorkState.Working:
                         if (_sessionStart is null)
                         {
+                            string? previousNote = _sessionNote;
                             _sessionStart = ToLocal(e.LastActivityUtc);
-                            noteChanged = _sessionNote is not null;
-                            _sessionNote = null;
+                            _sessionNote = _pendingNote;
+                            _pendingNote = null;
+                            noteChanged = !string.Equals(previousNote, _sessionNote, StringComparison.Ordinal);
                             changed = true;
                         }
 
@@ -245,6 +337,7 @@ namespace work_monitor
                 HistoryStore.RemoveCompletedRecord(last.Start, last.Stop.Value);
                 _sessionStart = last.Start;
                 _sessionNote = NormalizeNote(last.Note);
+                _pendingNote = null;
                 noteRestored = _sessionNote is not null;
                 changed = true;
             }
